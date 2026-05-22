@@ -2,9 +2,12 @@
 
 import asyncio
 import heapq
+import logging
 import time
 from typing import Any, Dict, Optional
 from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 
 class PriorityQueue:
@@ -33,34 +36,65 @@ class PriorityQueue:
 class TaskScheduler:
     def __init__(self):
         self._queues: Dict[str, PriorityQueue] = {}
-        self._scheduled: Dict[str, float] = {}
+        self._scheduled: Dict[str, Dict] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+
+    def _ensure_queue(self, queue: str) -> PriorityQueue:
+        if queue not in self._queues:
+            self._queues[queue] = PriorityQueue()
+        return self._queues[queue]
+
+    def _push_ready(self, task: Dict, queue: str, priority: int = 0) -> None:
+        task["queue"] = queue
+        task["priority"] = priority
+        self._ensure_queue(queue).push(task, priority)
 
     def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
         task["retries"] = 0
-
-        if queue not in self._queues:
-            self._queues[queue] = PriorityQueue()
-        self._queues[queue].push(task, priority)
+        self._push_ready(task, queue, priority)
         return task_id
 
     def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
-        self._scheduled[task_id] = time.time() + delay
+        task["scheduled_at"] = time.time()
+        task["ready_at"] = task["scheduled_at"] + delay
+        task["retries"] = 0
+        task["queue"] = queue
+        task["priority"] = priority
+        self._scheduled[task_id] = {
+            "task": task,
+            "ready_at": task["ready_at"],
+            "queue": queue,
+            "priority": priority,
+        }
         return task_id
+
+    def _promote_ready_scheduled(self, queue: str, now: float) -> None:
+        ready_ids = [
+            task_id
+            for task_id, scheduled in self._scheduled.items()
+            if scheduled["queue"] == queue and scheduled["ready_at"] <= now
+        ]
+        for task_id in ready_ids:
+            scheduled = self._scheduled.pop(task_id)
+            self._push_ready(scheduled["task"], queue, scheduled["priority"])
+
+        delayed_count = sum(
+            1
+            for scheduled in self._scheduled.values()
+            if scheduled["queue"] == queue and scheduled["ready_at"] > now
+        )
+        if delayed_count:
+            logger.debug("Deferred %s delayed job(s) for queue %s", delayed_count, queue)
 
     async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
         now = time.time()
-        expired = [tid for tid, t in self._scheduled.items() if t <= now]
-        for tid in expired:
-            task = self._scheduled.pop(tid)
-            if task:
-                self.enqueue(task, queue)
+        self._promote_ready_scheduled(queue, now)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
             task = self._queues[queue].pop()
@@ -77,7 +111,7 @@ class TaskScheduler:
         if task:
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self._push_ready(task, queue, priority=task.get("priority", 0))
                 return True
         return False
 

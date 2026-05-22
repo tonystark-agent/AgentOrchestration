@@ -1,4 +1,5 @@
 import pytest
+import asyncio
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -12,7 +13,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,21 +20,44 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_dequeue_skips_delayed_jobs_until_ready(self, monkeypatch):
+        current_time = 1000.0
+        monkeypatch.setattr("src.orchestrator.scheduler.time.time", lambda: current_time)
+
+        delayed_id = self.scheduler.schedule({"type": "delayed"}, delay=30, priority=100)
+        ready_id = self.scheduler.enqueue({"type": "ready"}, priority=1)
+
+        task = asyncio.run(self.scheduler.dequeue())
+
+        assert task["id"] == ready_id
+        assert task["type"] == "ready"
+        assert delayed_id in self.scheduler._scheduled
+
+    def test_dequeue_promotes_ready_scheduled_jobs_once(self, monkeypatch):
+        current_time = 1000.0
+        monkeypatch.setattr("src.orchestrator.scheduler.time.time", lambda: current_time)
+        delayed_id = self.scheduler.schedule({"type": "delayed"}, delay=10, priority=5)
+
+        monkeypatch.setattr("src.orchestrator.scheduler.time.time", lambda: 1011.0)
+        task = asyncio.run(self.scheduler.dequeue())
+
+        assert task["id"] == delayed_id
+        assert task["type"] == "delayed"
+        assert delayed_id not in self.scheduler._scheduled
+        assert asyncio.run(self.scheduler.dequeue()) is None
 
 # 2019-01-09T19:07:03 update
 
