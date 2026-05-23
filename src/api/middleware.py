@@ -2,20 +2,119 @@
 
 import time
 import logging
-from typing import Callable
+import base64
+import json
+import os
+from typing import Callable, Dict, Iterable, Optional
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
 logger = logging.getLogger(__name__)
 
+READ_SCOPES = {"agents:read", "agents:write", "agents:admin"}
+WRITE_SCOPES = {"agents:write", "agents:admin"}
+AUTHORIZED_ROLES = {"agent-worker", "workspace-admin", "service"}
+
+
+def _decode_jwt_payload(token: str) -> Dict:
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {}
+
+    try:
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+    except (ValueError, json.JSONDecodeError):
+        return {}
+
+
+def _claim_values(value) -> Iterable[str]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return tuple(part for part in value.split() if part)
+    if isinstance(value, (list, tuple, set)):
+        return tuple(str(part) for part in value)
+    return (str(value),)
+
+
+def _required_scopes(method: str) -> set:
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        return READ_SCOPES
+    return WRITE_SCOPES
+
+
+def _validate_jwt_claims(
+    payload: Dict,
+    method: str,
+    expected_audience: str,
+    revoked_ids: Iterable[str],
+) -> Optional[str]:
+    now = int(time.time())
+
+    if not payload:
+        return "malformed token"
+    if payload.get("jti") in set(revoked_ids):
+        return "revoked token"
+    try:
+        if "exp" in payload and int(payload["exp"]) <= now:
+            return "expired token"
+        if "nbf" in payload and int(payload["nbf"]) > now:
+            return "inactive token"
+    except (TypeError, ValueError):
+        return "malformed token"
+    if expected_audience not in _claim_values(payload.get("aud")):
+        return "invalid audience"
+
+    scopes = (
+        set(_claim_values(payload.get("scope"))) |
+        set(_claim_values(payload.get("scp")))
+    )
+    if scopes.isdisjoint(_required_scopes(method)):
+        return "insufficient scope"
+
+    roles = (
+        set(_claim_values(payload.get("role"))) |
+        set(_claim_values(payload.get("roles")))
+    )
+    if roles.isdisjoint(AUTHORIZED_ROLES):
+        return "insufficient role"
+
+    return None
+
 
 class AuthMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path.startswith("/api/v2") and request.url.path != "/api/v2/auth/token":
-            token = request.headers.get("Authorization", "")
-            if not token.startswith("Bearer "):
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
+        is_api_path = request.url.path.startswith("/api/v2")
+        is_token_path = request.url.path == "/api/v2/auth/token"
+        if is_api_path and not is_token_path:
+            header = request.headers.get("Authorization", "")
+            if not header.startswith("Bearer "):
                 return Response(status_code=401, content="Unauthorized")
+            token = header.removeprefix("Bearer ").strip()
+            if not token:
+                return Response(status_code=401, content="Unauthorized")
+
+            payload = _decode_jwt_payload(token)
+            expected_audience = os.getenv(
+                "AO_SERVICE_JWT_AUDIENCE",
+                "agent-workers",
+            )
+            revoked_ids = os.getenv("AO_REVOKED_JWT_IDS", "").split(",")
+            reason = _validate_jwt_claims(
+                payload,
+                request.method,
+                expected_audience,
+                revoked_ids,
+            )
+            if reason:
+                logger.warning("Rejected API token: %s", reason)
+                return Response(status_code=403, content="Forbidden")
         return await call_next(request)
 
 
@@ -26,14 +125,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self.window = window
         self._requests = {}
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         client_ip = request.client.host if request.client else "unknown"
         now = time.time()
 
         if client_ip not in self._requests:
             self._requests[client_ip] = []
 
-        self._requests[client_ip] = [t for t in self._requests[client_ip] if now - t < self.window]
+        self._requests[client_ip] = [
+            t for t in self._requests[client_ip]
+            if now - t < self.window
+        ]
 
         if len(self._requests[client_ip]) >= self.max_requests:
             return Response(status_code=429, content="Too many requests")
@@ -43,11 +149,21 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable,
+    ) -> Response:
         start = time.time()
         response = await call_next(request)
         duration = time.time() - start
-        logger.info(f"{request.method} {request.url.path} {response.status_code} {duration:.3f}s")
+        logger.info(
+            "%s %s %s %.3fs",
+            request.method,
+            request.url.path,
+            response.status_code,
+            duration,
+        )
         return response
 
 # 2019-03-01T18:35:19 update
